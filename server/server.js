@@ -7,6 +7,7 @@ const path = require('path');
 const env = require('./config/env');
 const { initDatabase, prisma } = require('./config/prisma');
 const { errorHandler } = require('./middleware/errorHandler');
+const asyncHandler = require('./utils/asyncHandler');
 
 const authRoutes = require('./routes/authRoutes');
 const transactionRoutes = require('./routes/transactionRoutes');
@@ -26,15 +27,22 @@ const aiRoutes = require('./routes/aiRoutes');
 
 const app = express();
 
+// Trust Railway / reverse proxy headers (required for accurate express-rate-limit IPs)
+app.set('trust proxy', 1);
+
 // Security HTTP headers
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 
-// CORS configuration
-const allowedOrigins = env.clientUrl.split(',').map((s) => s.trim());
+// CORS configuration (normalize trailing slashes across comma-separated origins)
+const allowedOrigins = env.clientUrl
+  .split(',')
+  .map((s) => s.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || allowedOrigins.includes(origin) || env.nodeEnv === 'development') {
+      const normalizedOrigin = origin ? origin.trim().replace(/\/+$/, '') : '';
+      if (!origin || allowedOrigins.includes(normalizedOrigin) || env.nodeEnv === 'development') {
         callback(null, true);
       } else {
         callback(new Error('Not allowed by CORS'));
@@ -77,10 +85,13 @@ app.use(
 app.use(express.urlencoded({ extended: true }));
 
 // Health check
-app.get('/api/health', async (req, res) => {
-  await prisma.$queryRaw`SELECT 1`;
-  res.json({ success: true, status: 'ok', timestamp: new Date().toISOString() });
-});
+app.get(
+  '/api/health',
+  asyncHandler(async (req, res) => {
+    await prisma.$queryRaw`SELECT 1`;
+    res.json({ success: true, status: 'ok', timestamp: new Date().toISOString() });
+  })
+);
 
 // Mount API routes
 app.use('/api/auth', authRoutes);
@@ -109,7 +120,7 @@ app.use(errorHandler);
 async function start() {
   await initDatabase();
   app.listen(env.port, () => {
-    console.log(`FinLedger API server listening on http://localhost:${env.port}`);
+    console.log(`FinLedger API server listening on port ${env.port}`);
   });
 }
 

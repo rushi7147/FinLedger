@@ -4,7 +4,9 @@ const crypto = require('crypto');
 const multer = require('multer');
 const { AppError } = require('../utils/errors');
 
-const uploadDir = path.join(__dirname, '..', 'uploads', 'receipts');
+const uploadDir = process.env.UPLOAD_DIR
+  ? path.resolve(process.env.UPLOAD_DIR)
+  : path.join(__dirname, '..', 'uploads', 'receipts');
 fs.mkdirSync(uploadDir, { recursive: true });
 
 const ALLOWED_MIME_TYPES = new Set([

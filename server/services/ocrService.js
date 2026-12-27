@@ -1,3 +1,4 @@
+const os = require('os');
 const Tesseract = require('tesseract.js');
 const { rupeesToPaise } = require('../utils/money');
 
@@ -138,6 +139,7 @@ async function scanReceiptImage(filePath) {
       }, 15000);
 
       Tesseract.createWorker('eng', 1, {
+        cachePath: os.tmpdir(),
         errorHandler: (err) => {
           if (!settled) {
             settled = true;
