@@ -1,0 +1,52 @@
+# Dependencies
+node_modules/
+
+# Production builds
+dist/
+dist-ssr/
+build/
+
+# Environment variables & secrets (keep .env.example)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# SQLite databases, journals & local backups
+server/prisma/dev.db*
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.backup-*
+*.pre_upi_removal_backup
+
+# Uploaded receipts & runtime OCR language data
+server/uploads/
+*.traineddata
+
+# Logs & JVM crash dumps
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+hs_err_pid*.log
+replay_pid*.log
+
+# IDE, OS & local tooling caches
+.sf/
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.tmp
+*.temp
+*.sw?
