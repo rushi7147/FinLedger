@@ -4,12 +4,24 @@ const { AppError } = require('../utils/errors');
 const asyncHandler = require('../utils/asyncHandler');
 const { rupeesToPaise } = require('../utils/money');
 const {
+  GENERIC_UPI_SCHEME_URI,
   generateTransactionRef,
   resolveConfiguredRecipientVpa,
   buildAndroidUpiUri,
+  buildAndroidIntentUri,
   verifyWebhookSignature,
 } = require('../utils/upi');
 const { syncUserNotifications } = require('../services/notificationService');
+
+const resolveUpiTarget = asyncHandler(async (req, res) => {
+  const merchantName = String(req.query.merchantName || '').trim();
+  const recipientVpa = resolveConfiguredRecipientVpa(merchantName);
+  res.json({
+    success: true,
+    hasConfiguredRecipient: Boolean(recipientVpa),
+    recipientVpa: recipientVpa || null,
+  });
+});
 
 const listPayments = asyncHandler(async (req, res) => {
   const payments = await prisma.paymentAttempt.findMany({
@@ -40,6 +52,7 @@ const initiatePayment = asyncHandler(async (req, res) => {
     description,
     note,
     upiApp = 'OTHER',
+    trRef: clientTrRef,
     idempotencyKey,
     createExpenseIfMissing,
     categoryId,
@@ -74,9 +87,12 @@ const initiatePayment = asyncHandler(async (req, res) => {
         success: true,
         duplicatePrevented: true,
         requiresRecipientDetails: !existingAttempt.upiUri,
+        launchMode: existingAttempt.upiUri ? 'MERCHANT_ADDRESSED' : 'GENERIC_CHOOSER',
+        androidIntentUri: buildAndroidIntentUri(existingAttempt.upiUri),
+        fallbackSchemeUri: existingAttempt.upiUri || GENERIC_UPI_SCHEME_URI,
         message: existingAttempt.upiUri
           ? undefined
-          : 'A direct merchant-directed UPI payment cannot be prepared using the merchant name alone because no valid recipient UPI ID is configured.',
+          : 'No merchant UPI ID is configured; opening Android UPI app chooser without a pre-filled payee.',
         paymentAttempt: existingAttempt,
       });
     }
@@ -105,15 +121,22 @@ const initiatePayment = asyncHandler(async (req, res) => {
         success: true,
         reusedPendingAttempt: true,
         requiresRecipientDetails: !activeAttempt.upiUri,
+        launchMode: activeAttempt.upiUri ? 'MERCHANT_ADDRESSED' : 'GENERIC_CHOOSER',
+        androidIntentUri: buildAndroidIntentUri(activeAttempt.upiUri),
+        fallbackSchemeUri: activeAttempt.upiUri || GENERIC_UPI_SCHEME_URI,
         message: activeAttempt.upiUri
           ? undefined
-          : 'A direct merchant-directed UPI payment cannot be prepared using the merchant name alone because no valid recipient UPI ID is configured.',
+          : 'No merchant UPI ID is configured; opening Android UPI app chooser without a pre-filled payee.',
         paymentAttempt: activeAttempt,
       });
     }
   }
 
-  const trRef = generateTransactionRef();
+  const safeClientTrRef =
+    clientTrRef && /^ET[A-Z0-9]{6,32}$/.test(String(clientTrRef).trim())
+      ? String(clientTrRef).trim()
+      : null;
+  const trRef = safeClientTrRef || generateTransactionRef();
   const configuredVpa = resolveConfiguredRecipientVpa(resolvedMerchantName);
   const generatedUpiUri = buildAndroidUpiUri({
     recipientVpa: configuredVpa,
@@ -195,9 +218,12 @@ const initiatePayment = asyncHandler(async (req, res) => {
   res.status(201).json({
     success: true,
     requiresRecipientDetails: !generatedUpiUri,
+    launchMode: generatedUpiUri ? 'MERCHANT_ADDRESSED' : 'GENERIC_CHOOSER',
+    androidIntentUri: buildAndroidIntentUri(generatedUpiUri),
+    fallbackSchemeUri: generatedUpiUri || GENERIC_UPI_SCHEME_URI,
     message: generatedUpiUri
       ? undefined
-      : 'A direct merchant-directed UPI payment cannot be prepared using the merchant name alone because no valid recipient UPI ID is configured.',
+      : 'No merchant UPI ID is configured; opened Android UPI app chooser without a pre-filled merchant payee.',
     paymentAttempt,
   });
 });
@@ -215,6 +241,32 @@ const getPaymentStatus = asyncHandler(async (req, res) => {
   res.json({
     success: true,
     requiresRecipientDetails: !paymentAttempt.upiUri,
+    launchMode: paymentAttempt.upiUri ? 'MERCHANT_ADDRESSED' : 'GENERIC_CHOOSER',
+    androidIntentUri: buildAndroidIntentUri(paymentAttempt.upiUri),
+    fallbackSchemeUri: paymentAttempt.upiUri || GENERIC_UPI_SCHEME_URI,
+    paymentAttempt,
+  });
+});
+
+const getPaymentByIdempotencyKey = asyncHandler(async (req, res) => {
+  const cleanKey = String(req.params.key || '').trim();
+  if (!cleanKey) throw new AppError('Idempotency key is required.', 400);
+
+  const paymentAttempt = await prisma.paymentAttempt.findUnique({
+    where: { userId_idempotencyKey: { userId: req.user.id, idempotencyKey: cleanKey } },
+    include: {
+      merchant: true,
+      transaction: { include: { category: true, wallet: true } },
+    },
+  });
+  if (!paymentAttempt) throw new AppError('Payment attempt not found.', 404);
+
+  res.json({
+    success: true,
+    requiresRecipientDetails: !paymentAttempt.upiUri,
+    launchMode: paymentAttempt.upiUri ? 'MERCHANT_ADDRESSED' : 'GENERIC_CHOOSER',
+    androidIntentUri: buildAndroidIntentUri(paymentAttempt.upiUri),
+    fallbackSchemeUri: paymentAttempt.upiUri || GENERIC_UPI_SCHEME_URI,
     paymentAttempt,
   });
 });
@@ -460,9 +512,11 @@ const reconcileManualUtr = asyncHandler(async (req, res) => {
 });
 
 module.exports = {
+  resolveUpiTarget,
   listPayments,
   initiatePayment,
   getPaymentStatus,
+  getPaymentByIdempotencyKey,
   submitManualUtr,
   markPaymentCancelledOrFailed,
   handleGatewayWebhook,

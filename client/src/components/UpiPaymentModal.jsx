@@ -10,6 +10,11 @@ import StatusBadge from './StatusBadge';
 import api from '../services/api';
 import { useToast } from '../context/ToastContext';
 import { formatCurrency, paiseToInputValue } from '../utils/formatters';
+import {
+  GENERIC_ANDROID_UPI_INTENT,
+  GENERIC_UPI_SCHEME_URI,
+  prefersAndroidIntentSyntax,
+} from '../utils/upiIntent';
 
 export default function UpiPaymentModal({
   isOpen,
@@ -97,6 +102,8 @@ export default function UpiPaymentModal({
       setAttemptData({
         paymentAttempt: data.paymentAttempt,
         requiresRecipientDetails: Boolean(data.requiresRecipientDetails),
+        androidIntentUri: data.androidIntentUri || GENERIC_ANDROID_UPI_INTENT,
+        fallbackSchemeUri: data.fallbackSchemeUri || GENERIC_UPI_SCHEME_URI,
       });
       onPaymentUpdated?.();
       toast('Pending expense payment recorded.');
@@ -280,22 +287,34 @@ export default function UpiPaymentModal({
             </div>
           </div>
 
-          {attemptData.paymentAttempt.upiUri ? (
+          {!attemptData.paymentAttempt.upiUri && (
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                <strong>App Launch Only (No Merchant UPI ID):</strong> A merchant-directed payment cannot be pre-addressed from the merchant name alone. Opening the UPI chooser launches your UPI app without pre-filling a merchant payee.
+              </span>
+            </div>
+          )}
+
+          <div className="space-y-2">
             <a
-              href={attemptData.paymentAttempt.upiUri}
+              href={
+                prefersAndroidIntentSyntax()
+                  ? attemptData.androidIntentUri || GENERIC_ANDROID_UPI_INTENT
+                  : attemptData.fallbackSchemeUri || attemptData.paymentAttempt.upiUri || GENERIC_UPI_SCHEME_URI
+              }
               className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-[#1E3A5F] text-white text-sm font-medium hover:bg-[#162d4a]"
             >
               <Smartphone className="w-4 h-4" />
               Open Android UPI App Chooser
             </a>
-          ) : (
-            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>
-                A direct merchant-directed UPI payment cannot be prepared using the merchant name alone because no valid recipient UPI ID is configured.
-              </span>
-            </div>
-          )}
+            <a
+              href={attemptData.fallbackSchemeUri || attemptData.paymentAttempt.upiUri || GENERIC_UPI_SCHEME_URI}
+              className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[11px] font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              Fallback: Open via standard upi://pay link
+            </a>
+          </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
             <div className="flex flex-wrap gap-2">

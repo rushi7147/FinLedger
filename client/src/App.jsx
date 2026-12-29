@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
-import { ToastProvider } from './context/ToastContext';
+import { ToastProvider, useToast } from './context/ToastContext';
 import ProtectedRoute from './components/ProtectedRoute';
 import DashboardLayout from './layouts/DashboardLayout';
 import AddTransactionChoiceModal from './components/AddTransactionChoiceModal';
@@ -9,6 +9,8 @@ import ManualTransactionModal from './components/ManualTransactionModal';
 import NewUpiTransactionModal from './components/NewUpiTransactionModal';
 import UpiPaymentModal from './components/UpiPaymentModal';
 import UpiResultModal from './components/UpiResultModal';
+import { initiatePendingPaymentKeepalive } from './services/api';
+import { getBestAndroidLaunchUrl, isAndroidDevice } from './utils/upiIntent';
 
 import {
   LoginPage,
@@ -32,12 +34,13 @@ import ExportPage from './pages/ExportPage';
 import SettingsPage from './pages/SettingsPage';
 
 function ProtectedShell() {
+  const { toast } = useToast();
   const [choiceOpen, setChoiceOpen] = useState(false);
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [newUpiModalOpen, setNewUpiModalOpen] = useState(false);
   const [editingTx, setEditingTx] = useState(null);
   const [upiContext, setUpiContext] = useState(null);
-  const [activeResult, setActiveResult] = useState(null); // { paymentAttemptId, unavailable, unsupportedDevice, requiresRecipientDetails }
+  const [activeResult, setActiveResult] = useState(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
   const cleanupRef = useRef(null);
@@ -74,12 +77,17 @@ function ProtectedShell() {
     if (raw) {
       try {
         const parsed = JSON.parse(raw);
-        if (parsed?.paymentAttemptId && Date.now() - parsed.startedAt < 30 * 60 * 1000) {
+        if ((parsed?.paymentAttemptId || parsed?.idempotencyKey) && Date.now() - parsed.startedAt < 30 * 60 * 1000) {
           setActiveResult({
-            paymentAttemptId: parsed.paymentAttemptId,
+            paymentAttemptId: parsed.paymentAttemptId || null,
+            idempotencyKey: parsed.idempotencyKey || null,
             unavailable: false,
-            unsupportedDevice: false,
-            requiresRecipientDetails: false,
+            unsupportedDevice: !isAndroidDevice(),
+            requiresRecipientDetails: Boolean(parsed.requiresRecipientDetails),
+            launchMode: parsed.launchMode || 'GENERIC_CHOOSER',
+            androidIntentUri: parsed.androidIntentUri || null,
+            fallbackSchemeUri: parsed.fallbackSchemeUri || null,
+            optimisticSummary: parsed.optimisticSummary || null,
           });
         } else {
           sessionStorage.removeItem('finledger_active_upi_tx');
@@ -94,104 +102,158 @@ function ProtectedShell() {
   }, []);
 
   /**
-   * Direct Android UPI Redirection (no payment gateway, no QR codes):
-   * - If no configured recipient VPA exists, shows a clear explanation without generating an invalid link.
-   * - On non-Android/desktop devices, explains that direct UPI app launching requires a compatible Android phone.
-   * - On Android Chrome with a valid upiUri, launches the system UPI app chooser via standard `upi://pay`
-   *   so the user chooses Google Pay, PhonePe, Paytm, BHIM, etc., and shows the result screen on return.
+   * Synchronous Android UPI Redirection (no payment gateway, no QR codes):
+   * - Starts keepalive POST /api/payments/initiate without blocking the click call stack.
+   * - Synchronously triggers Android `intent://` (or `upi://` for Firefox) in the genuine user gesture
+   *   so Chrome on Android never revokes user activation and opens the installed UPI app chooser.
+   * - On non-Android devices, skips redirect and displays the preserved Pending transaction.
    */
-  const startUpiRedirect = useCallback((paymentAttempt, requiresRecipientDetails = false) => {
-    cleanupRef.current?.();
-    setActiveResult(null);
+  const startUpiRedirect = useCallback(
+    ({ payload, launchTarget, idempotencyKey, trRef, onSaved }) => {
+      cleanupRef.current?.();
+      setActiveResult(null);
 
-    if (requiresRecipientDetails || !paymentAttempt?.upiUri) {
-      setActiveResult({
-        paymentAttemptId: paymentAttempt.id,
-        unavailable: false,
-        unsupportedDevice: false,
-        requiresRecipientDetails: true,
-      });
-      return;
-    }
+      const optimisticSummary = {
+        merchantName: payload.merchantName,
+        description: payload.description,
+        amountPaise: Math.round(Number(payload.amount) * 100),
+        trRef,
+        status: 'PENDING',
+      };
 
-    const isAndroid = /Android/i.test(navigator.userAgent);
-    if (!isAndroid) {
-      setActiveResult({
-        paymentAttemptId: paymentAttempt.id,
-        unavailable: false,
-        unsupportedDevice: true,
-        requiresRecipientDetails: false,
-      });
-      return;
-    }
+      const sessionState = {
+        paymentAttemptId: null,
+        idempotencyKey,
+        trRef,
+        startedAt: Date.now(),
+        requiresRecipientDetails: Boolean(launchTarget.requiresRecipientDetails),
+        launchMode: launchTarget.launchMode,
+        androidIntentUri: launchTarget.androidIntentUri,
+        fallbackSchemeUri: launchTarget.fallbackSchemeUri,
+        optimisticSummary,
+      };
+      sessionStorage.setItem('finledger_active_upi_tx', JSON.stringify(sessionState));
 
-    sessionStorage.setItem(
-      'finledger_active_upi_tx',
-      JSON.stringify({ paymentAttemptId: paymentAttempt.id, startedAt: Date.now() })
-    );
+      const initiatePromise = initiatePendingPaymentKeepalive(payload)
+        .then((data) => {
+          onSaved?.();
+          bumpRefresh();
+          const updatedSession = {
+            ...sessionState,
+            paymentAttemptId: data.paymentAttempt.id,
+            requiresRecipientDetails: Boolean(data.requiresRecipientDetails),
+            launchMode: data.launchMode || launchTarget.launchMode,
+            androidIntentUri: data.androidIntentUri || launchTarget.androidIntentUri,
+            fallbackSchemeUri: data.fallbackSchemeUri || launchTarget.fallbackSchemeUri,
+          };
+          sessionStorage.setItem('finledger_active_upi_tx', JSON.stringify(updatedSession));
+          setActiveResult((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  paymentAttemptId: data.paymentAttempt.id,
+                  requiresRecipientDetails: Boolean(data.requiresRecipientDetails),
+                  launchMode: data.launchMode || prev.launchMode,
+                  androidIntentUri: data.androidIntentUri || prev.androidIntentUri,
+                  fallbackSchemeUri: data.fallbackSchemeUri || prev.fallbackSchemeUri,
+                }
+              : prev
+          );
+          return data;
+        })
+        .catch((err) => {
+          toast(err.response?.data?.message || err.message || 'Could not save pending transaction', 'error');
+        });
 
-    const targetUri = paymentAttempt.upiUri;
-    let didLeaveApp = false;
-    let settled = false;
+      const android = isAndroidDevice();
+      if (!android) {
+        setActiveResult({
+          paymentAttemptId: null,
+          idempotencyKey,
+          unavailable: false,
+          unsupportedDevice: true,
+          requiresRecipientDetails: Boolean(launchTarget.requiresRecipientDetails),
+          launchMode: launchTarget.launchMode,
+          androidIntentUri: launchTarget.androidIntentUri,
+          fallbackSchemeUri: launchTarget.fallbackSchemeUri,
+          optimisticSummary,
+        });
+        void initiatePromise;
+        return;
+      }
 
-    const cleanup = () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('blur', onBlur);
-      window.removeEventListener('pagehide', onBlur);
-      window.removeEventListener('focus', onReturn);
-      clearTimeout(fallbackTimer);
-    };
+      const primaryLaunchUrl = getBestAndroidLaunchUrl(launchTarget);
+      let didLeaveApp = false;
+      let settled = false;
 
-    const showResult = (unavailable = false) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      setActiveResult({
-        paymentAttemptId: paymentAttempt.id,
-        unavailable,
-        unsupportedDevice: false,
-        requiresRecipientDetails: false,
-      });
-    };
+      const cleanup = () => {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        window.removeEventListener('blur', onBlur);
+        window.removeEventListener('pagehide', onBlur);
+        window.removeEventListener('focus', onReturn);
+        clearTimeout(fallbackTimer);
+      };
 
-    const onBlur = () => {
-      didLeaveApp = true;
-    };
+      const showResult = (unavailable = false) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        setActiveResult((prev) => ({
+          paymentAttemptId: prev?.paymentAttemptId || null,
+          idempotencyKey,
+          unavailable,
+          unsupportedDevice: false,
+          requiresRecipientDetails: Boolean(launchTarget.requiresRecipientDetails),
+          launchMode: prev?.launchMode || launchTarget.launchMode,
+          androidIntentUri: prev?.androidIntentUri || launchTarget.androidIntentUri,
+          fallbackSchemeUri: prev?.fallbackSchemeUri || launchTarget.fallbackSchemeUri,
+          optimisticSummary,
+        }));
+      };
 
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
+      const onBlur = () => {
         didLeaveApp = true;
-      } else if (document.visibilityState === 'visible' && didLeaveApp) {
-        showResult(false);
+      };
+
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'hidden') {
+          didLeaveApp = true;
+        } else if (document.visibilityState === 'visible' && didLeaveApp) {
+          showResult(false);
+        }
+      };
+
+      const onReturn = () => {
+        if (didLeaveApp) {
+          showResult(false);
+        }
+      };
+
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      window.addEventListener('blur', onBlur);
+      window.addEventListener('pagehide', onBlur);
+      window.addEventListener('focus', onReturn);
+
+      const fallbackTimer = setTimeout(() => {
+        if (settled) return;
+        if (!didLeaveApp && document.visibilityState === 'visible') {
+          showResult(true);
+        }
+      }, 1800);
+
+      cleanupRef.current = cleanup;
+
+      // Synchronous redirect while the user click gesture is still active
+      try {
+        window.location.href = primaryLaunchUrl;
+      } catch {
+        // Fallback timer will open result screen with direct clickable chooser links
       }
-    };
 
-    const onReturn = () => {
-      if (didLeaveApp) {
-        showResult(false);
-      }
-    };
-
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('blur', onBlur);
-    window.addEventListener('pagehide', onBlur);
-    window.addEventListener('focus', onReturn);
-
-    const fallbackTimer = setTimeout(() => {
-      if (settled) return;
-      if (!didLeaveApp && document.visibilityState === 'visible') {
-        showResult(true);
-      }
-    }, 1500);
-
-    cleanupRef.current = cleanup;
-
-    try {
-      window.location.assign(targetUri);
-    } catch {
-      // Fallback timer displays result screen with direct Open UPI App Chooser link
-    }
-  }, []);
+      void initiatePromise;
+    },
+    [toast]
+  );
 
   return (
     <DashboardLayout onFloatingAdd={openChoice}>
@@ -250,10 +312,18 @@ function ProtectedShell() {
 
       <UpiResultModal
         paymentAttemptId={activeResult?.paymentAttemptId || null}
+        idempotencyKey={activeResult?.idempotencyKey || null}
         unavailable={Boolean(activeResult?.unavailable)}
         unsupportedDevice={Boolean(activeResult?.unsupportedDevice)}
         requiresRecipientDetails={Boolean(activeResult?.requiresRecipientDetails)}
-        onClose={() => setActiveResult(null)}
+        launchMode={activeResult?.launchMode || 'GENERIC_CHOOSER'}
+        androidIntentUri={activeResult?.androidIntentUri || null}
+        fallbackSchemeUri={activeResult?.fallbackSchemeUri || null}
+        optimisticSummary={activeResult?.optimisticSummary || null}
+        onClose={() => {
+          sessionStorage.removeItem('finledger_active_upi_tx');
+          setActiveResult(null);
+        }}
         onUpdated={bumpRefresh}
       />
 

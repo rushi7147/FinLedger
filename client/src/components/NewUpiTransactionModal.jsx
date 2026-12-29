@@ -4,6 +4,7 @@ import Modal from './Modal';
 import api from '../services/api';
 import { useToast } from '../context/ToastContext';
 import { parseVoiceExpense, toDateInputString } from '../utils/formatters';
+import { buildAndroidLaunchTarget, generateClientTrRef } from '../utils/upiIntent';
 
 export default function NewUpiTransactionModal({
   isOpen,
@@ -18,6 +19,8 @@ export default function NewUpiTransactionModal({
   const [upiLaunching, setUpiLaunching] = useState(false);
   const [savingIncome, setSavingIncome] = useState(false);
   const [idempotencyKey, setIdempotencyKey] = useState('');
+  const [trRef, setTrRef] = useState('');
+  const [resolvedVpa, setResolvedVpa] = useState(null);
 
   // Voice Input state
   const [voiceLang, setVoiceLang] = useState('en-IN');
@@ -54,6 +57,8 @@ export default function NewUpiTransactionModal({
     }
 
     setIdempotencyKey(`upi-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    setTrRef(generateClientTrRef());
+    setResolvedVpa(null);
     setRecognizedText('');
     setInterimText('');
     setVoiceStatusMsg('');
@@ -87,6 +92,32 @@ export default function NewUpiTransactionModal({
       })
       .catch(() => toast('Failed to load form options', 'error'));
   }, [isOpen, toast]);
+
+  // Pre-resolve optional server-configured recipient VPA asynchronously while the user fills the form,
+  // so clicking Pay UPI executes the Android intent launch synchronously without any `await` delay.
+  useEffect(() => {
+    if (!isOpen || form.type !== 'EXPENSE') return undefined;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      api
+        .get('/payments/resolve-target', {
+          params: { merchantName: form.merchantName.trim() },
+        })
+        .then(({ data }) => {
+          if (!cancelled) {
+            setResolvedVpa(data?.recipientVpa || null);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setResolvedVpa(null);
+        });
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isOpen, form.type, form.merchantName]);
 
   const filteredCategories = categories.filter((c) => c.type === form.type);
 
@@ -295,31 +326,44 @@ export default function NewUpiTransactionModal({
       return;
     }
 
+    // IMPORTANT FOR ANDROID CHROME:
+    // Launch the Android UPI chooser synchronously in the genuine user-click stack BEFORE
+    // waiting on network calls so Chrome never revokes transient user activation.
     setUpiLaunching(true);
-    try {
-      const desc = form.description.trim() || `Payment to ${merchantLabel}`;
-      const { data } = await api.post('/payments/initiate', {
-        merchantId: resolvedMerchant?.id || null,
-        merchantName: merchantLabel,
-        amount: numAmount,
-        description: desc,
-        note: form.description.trim() || desc,
-        upiApp: 'OTHER',
-        idempotencyKey,
-        createExpenseIfMissing: true,
-        categoryId: form.categoryId,
-        walletId: form.walletId,
-        date: form.date,
-      });
+    const desc = form.description.trim() || `Payment to ${merchantLabel}`;
+    const activeTrRef = trRef || generateClientTrRef();
+    const launchTarget = buildAndroidLaunchTarget({
+      recipientVpa: resolvedVpa,
+      merchantName: merchantLabel,
+      amount: numAmount,
+      trRef: activeTrRef,
+      note: form.description.trim() || desc,
+    });
 
-      onSaved?.();
-      onClose();
-      onStartUpiRedirect?.(data.paymentAttempt, data.requiresRecipientDetails);
-    } catch (err) {
-      toast(err.response?.data?.message || 'Could not initiate UPI payment', 'error');
-    } finally {
-      setUpiLaunching(false);
-    }
+    const initiatePayload = {
+      merchantId: resolvedMerchant?.id || null,
+      merchantName: merchantLabel,
+      amount: numAmount,
+      description: desc,
+      note: form.description.trim() || desc,
+      upiApp: 'OTHER',
+      trRef: activeTrRef,
+      idempotencyKey,
+      createExpenseIfMissing: true,
+      categoryId: form.categoryId,
+      walletId: form.walletId,
+      date: form.date,
+    };
+
+    onClose();
+    onStartUpiRedirect?.({
+      payload: initiatePayload,
+      launchTarget,
+      idempotencyKey,
+      trRef: activeTrRef,
+      onSaved,
+    });
+    setUpiLaunching(false);
   };
 
   return (

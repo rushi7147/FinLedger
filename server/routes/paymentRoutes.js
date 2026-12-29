@@ -19,6 +19,7 @@ const initiateSchema = z.object({
   description: z.string().min(1, 'Payment description is required').max(120),
   note: z.string().max(120).optional().nullable(),
   upiApp: z.enum(['GPAY', 'PHONEPE', 'PAYTM', 'BHIM', 'OTHER']).default('OTHER'),
+  trRef: z.string().max(40).optional().nullable(),
   idempotencyKey: z.string().max(80).optional(),
   createExpenseIfMissing: z.boolean().optional(),
   categoryId: z.string().optional().nullable(),
@@ -26,6 +27,8 @@ const initiateSchema = z.object({
   date: z.string().optional().nullable(),
 });
 
+router.get('/resolve-target', paymentController.resolveUpiTarget);
+router.get('/by-idempotency/:key', paymentController.getPaymentByIdempotencyKey);
 router.get('/', paymentController.listPayments);
 router.post('/initiate', validate(initiateSchema), paymentController.initiatePayment);
 router.get('/:id', paymentController.getPaymentStatus);

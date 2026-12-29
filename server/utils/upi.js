@@ -3,6 +3,8 @@ const env = require('../config/env');
 const { paiseToRupees } = require('./money');
 
 const VPA_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/;
+const GENERIC_UPI_SCHEME_URI = 'upi://pay';
+const GENERIC_ANDROID_UPI_INTENT = 'intent://pay#Intent;scheme=upi;action=android.intent.action.VIEW;end';
 
 /**
  * Generates a unique transaction reference (`tr` param) for personal UPI tracking.
@@ -33,23 +35,37 @@ function resolveConfiguredRecipientVpa(merchantName) {
 }
 
 /**
- * Builds standard Android-compatible `upi://pay` intent URI only when a valid
- * configured recipient VPA is present. Never generates an invalid UPI link.
+ * Builds standard NPCI/Android `upi://pay` URI using RFC 3986 `%20` percent encoding
+ * (never `+`) only when a valid configured recipient VPA is present.
  */
 function buildAndroidUpiUri({ recipientVpa, merchantName, amountPaise, trRef, note }) {
   if (!recipientVpa || !VPA_REGEX.test(recipientVpa)) {
     return null;
   }
   const amount = paiseToRupees(amountPaise).toFixed(2);
-  const params = new URLSearchParams({
-    pa: recipientVpa,
-    pn: String(merchantName || 'Merchant').trim().slice(0, 50),
-    am: amount,
-    cu: 'INR',
-    tr: trRef,
-    tn: String(note || 'Personal expense payment').trim().slice(0, 80),
-  });
-  return `upi://pay?${params.toString()}`;
+  const fields = [
+    ['pa', recipientVpa],
+    ['pn', String(merchantName || 'Merchant').trim().slice(0, 50)],
+    ['am', amount],
+    ['cu', 'INR'],
+    ['tr', trRef],
+    ['tn', String(note || 'Personal expense payment').trim().slice(0, 80)],
+  ];
+  const query = fields.map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&');
+  return `upi://pay?${query}`;
+}
+
+/**
+ * Builds an Android Chrome `intent://` URI that invokes the system UPI app chooser
+ * (Google Pay, PhonePe, Paytm, BHIM, etc.). If no valid `upi://pay?...` exists,
+ * returns the generic Android UPI chooser intent without fabricating a payee address.
+ */
+function buildAndroidIntentUri(upiUri) {
+  if (!upiUri || !upiUri.startsWith('upi://pay?')) {
+    return GENERIC_ANDROID_UPI_INTENT;
+  }
+  const query = upiUri.slice('upi://pay?'.length);
+  return `intent://pay?${query}#Intent;scheme=upi;action=android.intent.action.VIEW;end`;
 }
 
 function verifyWebhookSignature(rawPayloadString, signatureHeader, secret) {
@@ -66,8 +82,11 @@ function verifyWebhookSignature(rawPayloadString, signatureHeader, secret) {
 }
 
 module.exports = {
+  GENERIC_UPI_SCHEME_URI,
+  GENERIC_ANDROID_UPI_INTENT,
   generateTransactionRef,
   resolveConfiguredRecipientVpa,
   buildAndroidUpiUri,
+  buildAndroidIntentUri,
   verifyWebhookSignature,
 };

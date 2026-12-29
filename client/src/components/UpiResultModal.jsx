@@ -6,50 +6,95 @@ import {
   AlertTriangle,
   ShieldAlert,
   Smartphone,
+  ExternalLink,
 } from 'lucide-react';
 import Modal from './Modal';
 import StatusBadge from './StatusBadge';
 import api from '../services/api';
 import { useToast } from '../context/ToastContext';
 import { formatCurrency } from '../utils/formatters';
+import { GENERIC_ANDROID_UPI_INTENT, GENERIC_UPI_SCHEME_URI } from '../utils/upiIntent';
 
 export default function UpiResultModal({
-  paymentAttemptId,
+  paymentAttemptId = null,
+  idempotencyKey = null,
   unavailable = false,
   unsupportedDevice = false,
   requiresRecipientDetails = false,
+  launchMode = 'GENERIC_CHOOSER',
+  androidIntentUri = null,
+  fallbackSchemeUri = null,
+  optimisticSummary = null,
   onClose,
   onUpdated,
 }) {
   const { toast } = useToast();
   const [attempt, setAttempt] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [updating, setUpdating] = useState(false);
+  const [serverUrls, setServerUrls] = useState({ intent: null, scheme: null });
 
   const fetchStatus = useCallback(async () => {
-    if (!paymentAttemptId) return;
+    if (!paymentAttemptId && !idempotencyKey) return;
     setLoading(true);
     try {
-      const { data } = await api.get(`/payments/${paymentAttemptId}`);
+      const endpoint = paymentAttemptId
+        ? `/payments/${paymentAttemptId}`
+        : `/payments/by-idempotency/${encodeURIComponent(idempotencyKey)}`;
+      const { data } = await api.get(endpoint);
       setAttempt(data.paymentAttempt);
+      setServerUrls({
+        intent: data.androidIntentUri || null,
+        scheme: data.fallbackSchemeUri || null,
+      });
     } catch {
+      // Wait briefly if keepalive POST is still completing in background
+      if (!paymentAttemptId && idempotencyKey) {
+        setTimeout(async () => {
+          try {
+            const { data } = await api.get(`/payments/by-idempotency/${encodeURIComponent(idempotencyKey)}`);
+            setAttempt(data.paymentAttempt);
+            setServerUrls({
+              intent: data.androidIntentUri || null,
+              scheme: data.fallbackSchemeUri || null,
+            });
+          } catch {
+            // Keep optimistic summary visible; user can still retry fetch
+          } finally {
+            setLoading(false);
+          }
+        }, 700);
+        return;
+      }
       toast('Could not load transaction details', 'error');
-    } finally {
-      setLoading(false);
     }
-  }, [paymentAttemptId, toast]);
+    setLoading(false);
+  }, [paymentAttemptId, idempotencyKey, toast]);
 
   useEffect(() => {
-    if (paymentAttemptId) {
+    if (paymentAttemptId || idempotencyKey) {
       fetchStatus();
     }
-  }, [paymentAttemptId, fetchStatus]);
+  }, [paymentAttemptId, idempotencyKey, fetchStatus]);
 
   const handleSetResult = async (status) => {
-    if (!attempt || updating) return;
+    if (updating) return;
+    let targetId = attempt?.id || paymentAttemptId;
+    if (!targetId && idempotencyKey) {
+      try {
+        const { data } = await api.get(`/payments/by-idempotency/${encodeURIComponent(idempotencyKey)}`);
+        targetId = data.paymentAttempt?.id;
+        setAttempt(data.paymentAttempt);
+      } catch {
+        toast('Still saving pending transaction, please tap again in a second.', 'info');
+        return;
+      }
+    }
+    if (!targetId) return;
+
     setUpdating(true);
     try {
-      const { data } = await api.post(`/payments/${attempt.id}/status`, {
+      const { data } = await api.post(`/payments/${targetId}/status`, {
         status,
         reason:
           status === 'FAILED'
@@ -85,19 +130,27 @@ export default function UpiResultModal({
     onClose();
   };
 
-  if (!paymentAttemptId) return null;
+  if (!paymentAttemptId && !idempotencyKey) return null;
+
+  const displayTx = attempt || optimisticSummary;
+  const effectiveIntentUrl =
+    serverUrls.intent || androidIntentUri || GENERIC_ANDROID_UPI_INTENT;
+  const effectiveSchemeUrl =
+    serverUrls.scheme || fallbackSchemeUri || attempt?.upiUri || GENERIC_UPI_SCHEME_URI;
+  const isMerchantAddressed =
+    Boolean(attempt?.upiUri) || (!requiresRecipientDetails && launchMode === 'MERCHANT_ADDRESSED');
 
   return (
     <Modal
       isOpen
       onClose={handleCloseKeepPending}
       title="Confirm UPI Payment"
-      subtitle={attempt ? `Ref: ${attempt.trRef}` : 'Loading transaction...'}
+      subtitle={displayTx?.trRef ? `Ref: ${displayTx.trRef}` : 'Saving pending transaction...'}
       maxWidth="max-w-md"
     >
-      {loading && !attempt ? (
+      {!displayTx && loading ? (
         <div className="py-8 text-center text-sm text-slate-500">Loading transaction details...</div>
-      ) : !attempt ? (
+      ) : !displayTx ? (
         <div className="py-6 text-center text-sm text-red-600">Transaction record not found.</div>
       ) : (
         <div className="space-y-4">
@@ -105,16 +158,16 @@ export default function UpiResultModal({
           <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3">
             <div className="min-w-0">
               <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                {attempt.merchantName}
+                {displayTx.merchantName}
               </p>
-              <p className="text-xs text-slate-500 mt-0.5 truncate">{attempt.description}</p>
+              <p className="text-xs text-slate-500 mt-0.5 truncate">{displayTx.description}</p>
             </div>
             <div className="text-right shrink-0">
               <p className="text-lg font-bold text-slate-900 dark:text-white tabular-nums">
-                {formatCurrency(attempt.amountPaise)}
+                {formatCurrency(displayTx.amountPaise)}
               </p>
               <div className="mt-1">
-                <StatusBadge status={attempt.status} />
+                <StatusBadge status={displayTx.status || 'PENDING'} />
               </div>
             </div>
           </div>
@@ -123,52 +176,54 @@ export default function UpiResultModal({
             <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
               <p>
-                Direct UPI app launching requires a compatible Android mobile device. Your transaction is saved as <strong>Pending</strong>.
+                Direct UPI app launching requires a compatible Android mobile browser. Your transaction is saved as <strong>Pending</strong>.
               </p>
             </div>
           )}
 
-          {!unsupportedDevice && (requiresRecipientDetails || !attempt.upiUri) && (
-            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
-              <p>
-                A direct merchant-directed UPI payment cannot be prepared using the merchant name alone because no valid recipient UPI ID is configured. No invalid payment link was generated. If you paid manually in your UPI app, confirm the result below.
-              </p>
-            </div>
-          )}
-
-          {!unsupportedDevice && unavailable && attempt.upiUri && (
+          {!unsupportedDevice && unavailable && (
             <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-2">
               <div className="flex gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
                 <p>
-                  No compatible UPI application opened automatically. Tap below on Android to open your installed UPI apps (Google Pay, PhonePe, Paytm, BHIM).
+                  No compatible UPI application opened automatically. If UPI apps (Google Pay, PhonePe, Paytm, BHIM) are installed on this phone, tap a direct launcher below.
                 </p>
               </div>
-              <a
-                href={attempt.upiUri}
-                className="w-full inline-flex items-center justify-center gap-2 py-2 px-3 rounded-lg bg-amber-600 text-white font-medium hover:bg-amber-700"
-              >
-                <Smartphone className="w-4 h-4" />
-                Open UPI App Chooser
-              </a>
             </div>
           )}
 
-          {!unsupportedDevice && !unavailable && attempt.upiUri && attempt.status === 'PENDING' && (
-            <a
-              href={attempt.upiUri}
-              className="w-full inline-flex items-center justify-center gap-2 py-2 px-3 rounded-lg border border-[#1E3A5F] text-[#1E3A5F] dark:text-blue-400 dark:border-blue-500 text-xs font-medium hover:bg-blue-50 dark:hover:bg-blue-950/30"
-            >
-              <Smartphone className="w-3.5 h-3.5" />
-              Open UPI App Chooser Again
-            </a>
+          {!isMerchantAddressed && (
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+              <p>
+                <strong>App Launch Only (No Merchant UPI ID):</strong> A merchant-directed UPI payment cannot be pre-addressed from the merchant name alone because no valid recipient UPI ID is configured. Opening the UPI app chooser only opens your UPI app — pay the merchant there, then confirm the result below.
+              </p>
+            </div>
+          )}
+
+          {!unsupportedDevice && (
+            <div className="space-y-2">
+              <a
+                href={effectiveIntentUrl}
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg border border-[#1E3A5F] bg-[#1E3A5F]/5 text-[#1E3A5F] dark:text-blue-400 dark:border-blue-500 text-xs font-semibold hover:bg-[#1E3A5F]/10"
+              >
+                <Smartphone className="w-4 h-4" />
+                Open Android UPI App Chooser
+              </a>
+              <a
+                href={effectiveSchemeUrl}
+                className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[11px] font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Fallback: Open via standard upi://pay link
+              </a>
+            </div>
           )}
 
           <div className="p-3 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2">
             <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-blue-600" />
             <span>
-              Returning from a UPI app does not verify payment. Select the outcome below to save this transaction.
+              Returning from a UPI app does not confirm payment. Choose the actual outcome below to save or update this expense.
             </span>
           </div>
 

@@ -31,4 +31,27 @@ api.interceptors.response.use(
   }
 );
 
+export async function initiatePendingPaymentKeepalive(payload) {
+  const baseUrl = String(API_BASE_URL || '/api').replace(/\/+$/, '');
+  const token = localStorage.getItem('finledger_token');
+
+  const response = await fetch(`${baseUrl}/payments/initiate`, {
+    method: 'POST',
+    keepalive: true,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const err = new Error(data.message || 'Could not save pending UPI payment');
+    err.response = { status: response.status, data };
+    throw err;
+  }
+  return data;
+}
+
 export default api;
